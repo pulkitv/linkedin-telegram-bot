@@ -1,0 +1,188 @@
+You are a senior full-stack engineer. Build a production-ready repo for:
+
+"Telegram → RAG multi-prompt research → LinkedIn post generator, with Telegram feedback loop and optional scheduling to auto-publish."
+
+## Goals
+1) I DM an “idea” to a Telegram bot.
+2) System fans the idea into multiple research prompts 
+First research prompt will search the web and create a detailed understanding document of the idea
+Second prompt will fetch atleast 5 real life cases or examples where this idea has been used
+Third prompt will create a detailed document from web research to criticize the idea using risks involved
+Forth prompt will create a document generating 5 clarifying questions on the idea and their answers using web search 
+(query generator → researcher prompts), pulls info from web/APIs/vector store, and consolidate all the answers in one place as a source for generating linked in content.
+3) From all that content, generate a polished LinkedIn post (<= 2,900 chars) in a concise, founder tone with 1 hook line, 2–4 crisp insights.
+4) Send the draft back to Telegram with inline buttons: [👍 Approve] [✍️ Revise] [🗓️ Schedule].
+5) If “Revise”: collect my free-text feedback, apply edits (while preserving voice), return updated draft. Loop until Approve.
+6) If “Approve”: ask to post now or schedule. If schedule, parse natural language time, store a job, and post at the time.
+7) If LinkedIn API creds are missing or insufficient, fall back to “copy-to-clipboard / preview + permalink instructions” mode.
+
+## Tech Stack (default)
+- Python 3.11, Poetry
+- FastAPI (HTTP server + health)
+- python-telegram-bot v20 (webhook mode) OR polling behind a flag
+- RAG: LangChain (or LlamaIndex) + FAISS (default) with option to switch to pgvector
+- LLM provider abstraction: OpenAI by default; easy swap to Anthropic/Google
+- Web search connectors: SerpAPI (primary), fallback to Tavily; simple RSS/Atom puller
+- HTML -> text: readability-lxml; content cache with TTL
+- Vector store: FAISS local index at ./storage/index
+- DB: SQLite + SQLModel (ideas, drafts, feedback, schedules, sources)
+- Scheduling: APScheduler (BackgroundScheduler)
+- Time parsing: dateparser; default TZ "Asia/Kolkata"
+- LinkedIn: v2 API client (shares/posts). If missing scopes, degrade gracefully.
+- Logging: structlog; tracing optional
+- Dockerfile + docker-compose
+- Tests: pytest
+
+## Repository Layout
+- app/
+  - main.py (FastAPI app: health, webhook endpoints)
+  - config.py (pydantic settings)
+  - db.py (SQLModel engine/session, migrations optional)
+  - models.py (Idea, SourceDoc, ResearchNote, Draft, Feedback, ScheduleJob)
+  - scheduler.py (APScheduler init, job funcs)
+  - telemetry.py (logging)
+- bot/
+  - telegram_bot.py (handlers, commands, callback queries)
+  - keyboards.py (inline keyboards: approve/revise/schedule)
+- rag/
+  - pipeline.py (Orchestrator: run_pipeline(idea_id))
+  - loaders.py (web fetchers, RSS, sitemap optional, robots.txt respect)
+  - embedder.py (LLM embeddings + FAISS)
+  - prompts.py (all prompt templates)
+  - writers.py (PostWriter, PostEditor)
+  - utils.py (chunking, deduping, citation formatting)
+- linkedin/
+  - client.py (publish_post(text), ensure_permissions(), share_preview())
+- tests/
+  - test_pipeline.py, test_editor.py, test_schedule.py
+- infra/
+  - Dockerfile, docker-compose.yml
+- README.md
+- .env.example
+- pyproject.toml
+- Makefile (make dev, test, run, format, lint)
+
+## Data Model (SQLModel)
+- Idea(id, chat_id, text, created_at, status)
+- SourceDoc(id, idea_id, url, title, snippet, content_path, fetched_at)
+- ResearchNote(id, idea_id, query, answer, confidence, citations_json)
+- Draft(id, idea_id, version, text, meta_json, created_at, status)
+- Feedback(id, draft_id, text, applied_at, diff)
+- ScheduleJob(id, draft_id, run_at (UTC), tz, status, external_post_id)
+
+## Telegram Flow
+Commands:
+- /start → greet, brief instructions
+- Any message → treat as new idea; create Idea, kick off pipeline; reply "Working…" then send the first draft
+- On draft message show inline:
+  [👍 Approve] (cb_data: approve:<draft_id>)
+  [✍️ Revise] (cb_data: revise:<draft_id>)
+  [🗓️ Schedule] (cb_data: schedule:<draft_id>)
+Callbacks:
+- approve → ask “Post now or schedule?” [Post now] [Pick time]
+- revise → ask “Tell me what to change.” then call PostEditor prompt; create new Draft(version+1)
+- schedule → ask “When should I post? (e.g., ‘tomorrow 9am’)”; parse with dateparser (default Asia/Kolkata), store job, confirm
+
+## RAG Orchestration
+1) QueryGenerator prompt expands the idea into 4–7 focused sub-queries covering: facts, market context, opposing view, examples/data points, risks, and a punchy takeaway.
+First research prompt will search the web and create a detailed understanding document of the idea
+Second prompt will fetch atleast 5 real life cases or examples where this idea has been used
+Third prompt will create a detailed document from web research to criticize the idea using risks involved
+Forth prompt will create a document generating 5 clarifying questions on the idea and their answers using web search 
+
+2) For each sub-query:
+   - Search via SerpAPI; fetch top N links (dedupe domains); scrape with readability
+   - Chunk + embed → vector store
+   - Optional: direct wiki/company page fetcher
+3) Researcher prompt distills each sub-query’s sources into bullet insights with inline source titles and URLs.
+4) Synthesizer aggregates all notes into a 5-point brief: Hook, Context, Evidence (4-5 insights with data), Contrarian angle or risk.
+5) PostWriter prompt turns the brief into a LinkedIn-ready post:
+   - Max length 2,900 chars
+   - Hook first line (1–2 sentences)
+   - 4–5 tight paragraphs; line breaks ok
+   - No emojis by default; parameter to enable
+6) Send draft to Telegram.
+
+## Feedback Loop
+- PostEditor prompt: apply user feedback exactly; preserve tone; keep within 2,900 chars; keep claims grounded; do not invent citations.
+- Return updated draft (version+1) to Telegram with same buttons.
+
+## Scheduling & Publishing
+- If “Post now”: linkedin.client.publish_post(text)
+- If “Pick time”: parse to UTC; APScheduler add_job(publish_post, run_date=…)
+- On success: store external_post_id, reply with permalink
+- If API missing/forbidden: return preview and instructions; keep schedule for reminder ping via Telegram
+
+## Prompt Templates (create in rag/prompts.py)
+- QUERY_GENERATOR(system): 
+  "You expand a user idea into targeted research queries. Output 4–7 JSON objects: {purpose, query, must_cover, ideal_sources}"
+- RESEARCHER(system):
+  "You read multiple sources and produce 5–8 bullets with facts, numbers, and URLs. Be precise; list mini-citations."
+- SYNTHESIS(system):
+  "You compress researcher bullets into a 5-part brief: Hook, Context, Evidence(x3), Counterpoint/Risk, CTA seed."
+- POST_WRITER(system):
+  "You write a LinkedIn post: hook, concise body, CTA, <= 2900 chars, plain English, no hype, optional 3 hashtags."
+- POST_EDITOR(system):
+  "You edit the post per user feedback while preserving tone and structure; keep factual integrity and length limit."
+
+## LinkedIn API (linkedin/client.py)
+- Read env: LINKEDIN_ACCESS_TOKEN, LINKEDIN_ORGANIC_URN (author)
+- Implement publish_post(text) using v2 endpoint (shares/posts). Include a dry_run flag.
+- publish_post returns {permalink, id}. If 403/insufficient scope, raise LinkedInPermissionsError.
+- share_preview(text): returns safe fallback instructions + text block.
+
+## Config & Secrets (.env.example)
+TELEGRAM_BOT_TOKEN=
+TELEGRAM_WEBHOOK_URL= (if using webhook)
+OPENAI_API_KEY=
+SERPAPI_API_KEY=
+TAVILY_API_KEY= (optional)
+LINKEDIN_ACCESS_TOKEN=
+LINKEDIN_ORGANIC_URN= (e.g., "urn:li:person:XXXX")
+DEFAULT_TIMEZONE=Asia/Kolkata
+EMBEDDING_MODEL=text-embedding-3-large
+GENERATION_MODEL=gpt-4o (make swappable via env)
+MAX_TOKENS=4096
+
+## Key Files to Implement (write real code)
+- app/main.py:
+  - create_app(), /healthz, /telegram webhook endpoint
+- bot/telegram_bot.py:
+  - handlers for text, callbacks, state mgmt for revise/schedule
+- rag/pipeline.py:
+  - run_pipeline(idea_id): expand → fetch → embed → research → synthesize → write → save Draft → send_to_telegram()
+- linkedin/client.py:
+  - publish_post(text), share_preview(text), ensure_permissions()
+- scheduler.py:
+  - init_scheduler(app), add_job_for_draft(draft_id, dt_utc)
+- tests/*.py:
+  - unit tests for editor, synthesis, and schedule parsing
+
+## UX Details (Telegram)
+- When working: send chat action "typing…"
+- Draft message format:
+  Title: "Draft v{n}"
+  Body: post text (monospace fenced)
+  Footer: "~{char_count} chars"
+  Buttons: [👍 Approve] [✍️ Revise] [🗓️ Schedule]
+- On errors: surface concise message + log full error server-side
+
+## Non-Goals / Constraints
+- Do NOT auto-post without explicit approval
+- Respect robots.txt; back off on 429
+- Cap outbound fetches per idea (e.g., 12 pages)
+- Keep code under 1,200 lines excluding lockfiles
+
+## Acceptance Criteria
+- `make dev` runs server; `/healthz` returns 200
+- Sending an idea in Telegram returns a first draft within one run
+- “Revise” applies feedback accurately within 1 iteration
+- “Schedule” accepts inputs like “tomorrow 9am”, “Mon 7:30 pm”
+- If LinkedIn creds valid, posting works; else graceful fallback
+- `pytest -q` passes
+
+## Deliverables
+- Full repo with code, tests, Dockerfile, README with setup (Telegram webhook/polling), LinkedIn app notes, env setup, and example screenshots of Telegram flows.
+- Provide seeded demo command: `python scripts/demo_pipeline.py "AI agentic workflows for PMs"` that prints a post without Telegram.
+
+Now generate the entire codebase as described, with clear docstrings and TODOs for any optional parts.
